@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Copy, Download, ExternalLink, Trash2, FileText, Check } from 'lucide-react';
 
 const SAMPLE_TEXT = `Check out https://gmail.com/mail/u/0/#inbox
@@ -10,6 +10,89 @@ Array.from(document.querySelectorAll('a'))
   .map(a => a.href)
   .filter(h => h)
   .join('\\n');`;
+
+type ExtractOptions = {
+  simplifyJobsOnly: boolean;
+  stripQueries: boolean;
+  dedupe: boolean;
+  domainFilter: string;
+};
+
+const normalizeRawInput = (raw: string) => {
+  if (!raw) {
+    return '';
+  }
+
+  let normalized = raw;
+  const wrapped = normalized.match(/^['"]([\s\S]*)['"]$/);
+  if (wrapped) {
+    normalized = wrapped[1];
+  }
+
+  if (normalized.includes('\\r\\n')) {
+    normalized = normalized.replace(/\\r\\n/g, '\n');
+  }
+  if (normalized.includes('\\n')) {
+    normalized = normalized.replace(/\\n/g, '\n');
+  }
+  if (normalized.includes('\\t')) {
+    normalized = normalized.replace(/\\t/g, '\t');
+  }
+
+  return normalized.replace(/\r\n/g, '\n');
+};
+
+const normalizeDomainFilter = (value: string) =>
+  value.trim().replace(/^['"]+|['"]+$/g, '').toLowerCase();
+
+const extractLinksFromText = (text: string, options: ExtractOptions) => {
+  const normalizedText = normalizeRawInput(text);
+  const urlRegex = /https?:\/\/[^\s"'<>]+/gi;
+  const matches = normalizedText.match(urlRegex) || [];
+  const normalizedFilter = normalizeDomainFilter(options.domainFilter);
+
+  let urls = matches
+    .map((rawUrl) => {
+      const cleaned = rawUrl.trim().replace(/['"),;.]+$/, '');
+
+      try {
+        const urlObj = new URL(cleaned);
+        const hostname = urlObj.hostname.toLowerCase();
+        const isSimplifyHost =
+          hostname === 'simplify.jobs' || hostname.endsWith('.simplify.jobs');
+
+        if (normalizedFilter && !hostname.endsWith(normalizedFilter)) {
+          return null;
+        }
+
+        if (
+          options.simplifyJobsOnly &&
+          (!isSimplifyHost || !urlObj.pathname.startsWith('/p/'))
+        ) {
+          return null;
+        }
+
+        if (options.stripQueries) {
+          urlObj.search = '';
+          urlObj.hash = '';
+        }
+
+        return options.stripQueries
+          ? `${urlObj.origin}${urlObj.pathname}`
+          : urlObj.href;
+      } catch {
+        return null;
+      }
+    })
+    .filter((url): url is string => url !== null);
+
+  if (options.dedupe) {
+    urls = Array.from(new Set(urls));
+  }
+
+  urls.sort((a, b) => a.localeCompare(b));
+  return urls;
+};
 
 function App() {
   const [inputText, setInputText] = useState('');
@@ -23,6 +106,20 @@ function App() {
   const [snippetCopied, setSnippetCopied] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const runExtraction = useCallback(
+    (text: string, overrides: Partial<ExtractOptions> = {}) => {
+      const urls = extractLinksFromText(text, {
+        simplifyJobsOnly,
+        stripQueries,
+        dedupe,
+        domainFilter,
+        ...overrides,
+      });
+      setExtractedLinks(urls);
+    },
+    [simplifyJobsOnly, stripQueries, dedupe, domainFilter]
+  );
+
   useEffect(() => {
     const saved = localStorage.getItem('linkExtractorSettings');
     if (saved) {
@@ -31,7 +128,10 @@ function App() {
         setSimplifyJobsOnly(settings.simplifyJobsOnly ?? true);
         setStripQueries(settings.stripQueries ?? true);
         setDedupe(settings.dedupe ?? true);
-        setDomainFilter(settings.domainFilter ?? 'simplify.jobs');
+        const savedFilter = typeof settings.domainFilter === 'string'
+          ? normalizeDomainFilter(settings.domainFilter)
+          : 'simplify.jobs';
+        setDomainFilter(savedFilter);
       } catch (e) {
         console.error('Failed to load settings', e);
       }
@@ -39,9 +139,9 @@ function App() {
 
     setInputText(SAMPLE_TEXT);
     setTimeout(() => {
-      extractLinks(SAMPLE_TEXT);
+      runExtraction(SAMPLE_TEXT);
     }, 100);
-  }, []);
+  }, [runExtraction]);
 
   useEffect(() => {
     localStorage.setItem('linkExtractorSettings', JSON.stringify({
@@ -52,52 +152,35 @@ function App() {
     }));
   }, [simplifyJobsOnly, stripQueries, dedupe, domainFilter]);
 
-  const extractLinks = (text: string) => {
-    const urlRegex = /https?:\/\/[^\s"'<>]+/gi;
-    const matches = text.match(urlRegex) || [];
-
-    let urls = matches.map(url => {
-      let cleaned = url.replace(/[),;.]+$/, '');
-
-      try {
-        const urlObj = new URL(cleaned);
-
-        if (domainFilter && !urlObj.hostname.endsWith(domainFilter)) {
-          return null;
-        }
-
-        if (simplifyJobsOnly && domainFilter === 'simplify.jobs') {
-          if (!(urlObj.hostname.endsWith('simplify.jobs') && urlObj.pathname.startsWith('/p/'))) {
-            return null;
-          }
-        }
-
-        if (stripQueries) {
-          urlObj.search = '';
-        }
-
-        return urlObj.href;
-      } catch (e) {
-        return null;
-      }
-    }).filter((url): url is string => url !== null);
-
-    if (dedupe) {
-      urls = Array.from(new Set(urls));
-    }
-
-    urls.sort();
-    setExtractedLinks(urls);
+  const handleInputChange = (value: string) => {
+    const normalizedValue = normalizeRawInput(value);
+    setInputText(normalizedValue);
+    runExtraction(normalizedValue);
   };
 
   const handleExtract = () => {
-    extractLinks(inputText);
+    runExtraction(inputText);
   };
 
-  const handlePaste = () => {
-    setTimeout(() => {
-      extractLinks(inputText);
-    }, 0);
+  const handleSimplifyToggle = (checked: boolean) => {
+    setSimplifyJobsOnly(checked);
+    runExtraction(inputText, { simplifyJobsOnly: checked });
+  };
+
+  const handleStripQueriesToggle = (checked: boolean) => {
+    setStripQueries(checked);
+    runExtraction(inputText, { stripQueries: checked });
+  };
+
+  const handleDedupeToggle = (checked: boolean) => {
+    setDedupe(checked);
+    runExtraction(inputText, { dedupe: checked });
+  };
+
+  const handleDomainFilterChange = (value: string) => {
+    const sanitized = normalizeDomainFilter(value);
+    setDomainFilter(sanitized);
+    runExtraction(inputText, { domainFilter: sanitized });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -209,10 +292,7 @@ function App() {
             <textarea
               ref={textareaRef}
               value={inputText}
-              onChange={(e) => {
-                setInputText(e.target.value);
-                handlePaste();
-              }}
+              onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder="Paste console output here..."
               className="w-full h-36 bg-[#0b1220] border border-gray-800 rounded-xl p-4 text-[#e5e7eb] placeholder-[#6B7280] focus:outline-none focus:ring-2 focus:ring-[#60A5FA] focus:border-transparent transition-all resize-y font-mono text-sm"
@@ -224,7 +304,7 @@ function App() {
                   <input
                     type="checkbox"
                     checked={simplifyJobsOnly}
-                    onChange={(e) => setSimplifyJobsOnly(e.target.checked)}
+                    onChange={(e) => handleSimplifyToggle(e.target.checked)}
                     className="w-4 h-4 rounded bg-[#0b1220] border-gray-700 text-[#60A5FA] focus:ring-[#60A5FA] focus:ring-offset-0 cursor-pointer"
                   />
                   <span className="text-sm text-[#9CA3AF] group-hover:text-[#e5e7eb] transition-colors select-none">
@@ -236,7 +316,7 @@ function App() {
                   <input
                     type="checkbox"
                     checked={stripQueries}
-                    onChange={(e) => setStripQueries(e.target.checked)}
+                    onChange={(e) => handleStripQueriesToggle(e.target.checked)}
                     className="w-4 h-4 rounded bg-[#0b1220] border-gray-700 text-[#60A5FA] focus:ring-[#60A5FA] focus:ring-offset-0 cursor-pointer"
                   />
                   <span className="text-sm text-[#9CA3AF] group-hover:text-[#e5e7eb] transition-colors select-none">
@@ -248,7 +328,7 @@ function App() {
                   <input
                     type="checkbox"
                     checked={dedupe}
-                    onChange={(e) => setDedupe(e.target.checked)}
+                    onChange={(e) => handleDedupeToggle(e.target.checked)}
                     className="w-4 h-4 rounded bg-[#0b1220] border-gray-700 text-[#60A5FA] focus:ring-[#60A5FA] focus:ring-offset-0 cursor-pointer"
                   />
                   <span className="text-sm text-[#9CA3AF] group-hover:text-[#e5e7eb] transition-colors select-none">
@@ -262,7 +342,7 @@ function App() {
                 <input
                   type="text"
                   value={domainFilter}
-                  onChange={(e) => setDomainFilter(e.target.value)}
+                  onChange={(e) => handleDomainFilterChange(e.target.value)}
                   placeholder="e.g. simplify.jobs"
                   className="flex-1 min-w-[200px] max-w-xs bg-[#0b1220] border border-gray-800 rounded-lg px-3 py-1.5 text-sm text-[#e5e7eb] placeholder-[#6B7280] focus:outline-none focus:ring-2 focus:ring-[#60A5FA] focus:border-transparent transition-all"
                 />
